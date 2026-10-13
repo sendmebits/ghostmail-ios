@@ -2,7 +2,7 @@
 // This file is shared across all targets
 
 // Version configuration - update here to sync all targets
-MARKETING_VERSION = 2.0.12
+MARKETING_VERSION = 2.0.13
 CURRENT_PROJECT_VERSION = 1
 
 // Other shared settings
