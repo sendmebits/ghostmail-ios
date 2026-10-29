@@ -11,12 +11,33 @@ private func debugLog(_ message: @autoclosure () -> String) {
     #endif
 }
 
+/// The extension's principal class. It only hosts `ShareViewController` in a system
+/// `UINavigationController`, so the bar is placed (and, on iPhone Duo, oriented) by the
+/// system and its safe areas come from UIKit instead of a hand-built, top-pinned bar.
+final class ShareNavigationController: UINavigationController {
+    // The extension host may create the principal class through either initializer,
+    // so both install the content controller.
+    override init(nibName nibNameOrNil: String?, bundle nibBundleOrNil: Bundle?) {
+        super.init(nibName: nibNameOrNil, bundle: nibBundleOrNil)
+        setViewControllers([ShareViewController()], animated: false)
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setViewControllers([ShareViewController()], animated: false)
+    }
+}
+
 class ShareViewController: UIViewController {
     private var websiteDomain: String?
     private var titleLabel: UILabel!
     private var descriptionLabel: UILabel!
-    private var createButton: UIButton!
-    private var cancelButton: UIButton!
+
+    /// The extension context is injected into the principal class (the navigation
+    /// controller); fall back to it explicitly rather than relying on ancestor lookup.
+    private var hostContext: NSExtensionContext? {
+        extensionContext ?? navigationController?.extensionContext
+    }
     
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -27,33 +48,13 @@ class ShareViewController: UIViewController {
     private func setupUI() {
         view.backgroundColor = UIColor.systemBackground
         
-        // Navigation bar with extra padding for iOS 26
-        let navBar = UINavigationBar()
-        navBar.translatesAutoresizingMaskIntoConstraints = false
-        navBar.prefersLargeTitles = false
-        
-        // Add extra padding to the navigation bar
-        let appearance = UINavigationBarAppearance()
-        appearance.configureWithOpaqueBackground()
-        appearance.backgroundColor = UIColor.systemBackground
-        navBar.standardAppearance = appearance
-        navBar.scrollEdgeAppearance = appearance
-        
-        let navItem = UINavigationItem(title: "Create Email Alias")
-        
-        cancelButton = UIButton(type: .system)
-        cancelButton.setTitle("Cancel", for: .normal)
-        cancelButton.addTarget(self, action: #selector(cancelTapped), for: .touchUpInside)
-        navItem.leftBarButtonItem = UIBarButtonItem(customView: cancelButton)
-        
-        createButton = UIButton(type: .system)
-        createButton.setTitle("Create", for: .normal)
-        createButton.titleLabel?.font = UIFont.boldSystemFont(ofSize: 17)
-        createButton.addTarget(self, action: #selector(createTapped), for: .touchUpInside)
-        navItem.rightBarButtonItem = UIBarButtonItem(customView: createButton)
-        
-        navBar.setItems([navItem], animated: false)
-        view.addSubview(navBar)
+        // Title and buttons live on the navigation item; the navigation controller
+        // owns the bar, so there is no manual bar layout or padding.
+        navigationItem.title = "Create Email Alias"
+        navigationItem.leftBarButtonItem = UIBarButtonItem(
+            title: "Cancel", style: .plain, target: self, action: #selector(cancelTapped))
+        navigationItem.rightBarButtonItem = UIBarButtonItem(
+            title: "Create", style: .done, target: self, action: #selector(createTapped))
         
         // Main content
         let stackView = UIStackView()
@@ -79,16 +80,14 @@ class ShareViewController: UIViewController {
         descriptionLabel.numberOfLines = 0
         stackView.addArrangedSubview(descriptionLabel)
         
-        // Constraints with extra padding for iOS 26
+        // Readable content guide: derived from the safe area and layout margins, so the
+        // text stays clear of asymmetric insets (status area, vertical bar) and keeps a
+        // comfortable measure on wide displays. Centered in the area below the bar.
+        let readable = view.readableContentGuide
         NSLayoutConstraint.activate([
-            // Add more top padding to the navigation bar
-            navBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
-            navBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            navBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            
-            stackView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            stackView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 40),
-            stackView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -40)
+            stackView.centerYAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerYAnchor),
+            stackView.leadingAnchor.constraint(equalTo: readable.leadingAnchor, constant: 24),
+            stackView.trailingAnchor.constraint(equalTo: readable.trailingAnchor, constant: -24)
         ])
     }
     
@@ -102,7 +101,7 @@ class ShareViewController: UIViewController {
     }
 
     private func extractWebsiteDomain() {
-        guard let extensionItem = extensionContext?.inputItems.first as? NSExtensionItem else { return }
+        guard let extensionItem = hostContext?.inputItems.first as? NSExtensionItem else { return }
         let providers = extensionItem.attachments ?? []
         
         if let provider = providers.first(where: { $0.hasItemConformingToTypeIdentifier(UTType.url.identifier) }) {
@@ -133,7 +132,7 @@ class ShareViewController: UIViewController {
 
     private func handleInputAndOpenHostApp() {
         debugLog("[GhostMailShareExt] handleInputAndOpenHostApp start")
-        guard let extensionItem = self.extensionContext?.inputItems.first as? NSExtensionItem else {
+        guard let extensionItem = self.hostContext?.inputItems.first as? NSExtensionItem else {
             debugLog("[GhostMailShareExt] No extension item")
             completeRequest()
             return
@@ -172,7 +171,7 @@ class ShareViewController: UIViewController {
             return
         }
         DispatchQueue.main.async {
-            self.extensionContext?.open(openURL, completionHandler: { success in
+            self.hostContext?.open(openURL, completionHandler: { success in
                 debugLog("[GhostMailShareExt] extensionContext open success=\(success)")
                 if !success {
                     self.openViaResponderChain(openURL)
@@ -220,6 +219,6 @@ class ShareViewController: UIViewController {
     }
 
     private func completeRequest() {
-        self.extensionContext?.completeRequest(returningItems: [], completionHandler: nil)
+        self.hostContext?.completeRequest(returningItems: [], completionHandler: nil)
     }
 }

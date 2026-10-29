@@ -253,6 +253,9 @@ struct AuthenticationView: View {
             
             Spacer()
         }
+        // Keep the form at a readable width on wide displays; a no-op on narrow ones.
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity)
         }  // End ScrollView
         .onAppear {
             // Pre-fill account/zone IDs if we have restored zone data (iCloud restore scenario)

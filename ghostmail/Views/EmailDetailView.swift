@@ -5,6 +5,7 @@ import UIKit
 struct EmailDetailView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var cloudflareClient: CloudflareClient
     @State private var isEditing = false
     @State private var isLoading = false
@@ -16,6 +17,11 @@ struct EmailDetailView: View {
     @State private var isLoadingIcon = false
     @Bindable private var email: EmailAlias
     @Binding var needsRefresh: Bool
+    /// Set when this view is the root of the split view's detail column, where
+    /// `dismiss()` has nothing to pop. It clears the selection instead, which returns
+    /// to the list when the split view is collapsed and shows the placeholder when not.
+    /// Left nil when pushed from the statistics screens, where `dismiss()` is correct.
+    private let onFinish: (() -> Void)?
     @AppStorage("themePreference") private var themePreferenceRaw: String = "Auto"
     
     // Use @State for temporary edits
@@ -35,9 +41,10 @@ struct EmailDetailView: View {
     @State private var showStatisticsDetail = false
     @State private var showEmailCompose = false
     
-    init(email: EmailAlias, needsRefresh: Binding<Bool>) {
+    init(email: EmailAlias, needsRefresh: Binding<Bool>, onFinish: (() -> Void)? = nil) {
         self.email = email
         self._needsRefresh = needsRefresh
+        self.onFinish = onFinish
         _tempWebsite = State(initialValue: email.website)
         _tempNotes = State(initialValue: email.notes)
         _tempIsEnabled = State(initialValue: email.isEnabled)
@@ -547,6 +554,10 @@ struct EmailDetailView: View {
                     }
                     .padding(.horizontal)
                 }
+                // Keep the cards at a readable width on wide displays (unfolded iPhone Duo,
+                // iPad, wide Split View windows) and center them; a no-op on narrow ones.
+                .frame(maxWidth: 700)
+                .frame(maxWidth: .infinity)
             }
             .refreshable {
                 // Refresh statistics (bypass cache for fresh data)
@@ -762,7 +773,7 @@ struct EmailDetailView: View {
                 modelContext.delete(email)
                 try modelContext.save()
                 needsRefresh = true
-                dismiss()
+                finish(afterSave: false)
             } else {
                 // No Cloudflare rule reference (e.g. partial sync) — tell the user
                 // instead of silently doing nothing
@@ -851,8 +862,8 @@ struct EmailDetailView: View {
             
             needsRefresh = true
             
-            // Dismiss the view after successful save
-            dismiss()
+            // Leave the screen after a successful save
+            finish(afterSave: true)
         } catch {
             debugLog("Error saving changes: \(error)")
             self.error = error
@@ -862,6 +873,25 @@ struct EmailDetailView: View {
         }
         
         isLoading = false
+    }
+    
+    /// Leaves this screen after a successful save or delete.
+    ///
+    /// - Pushed from a statistics screen (`onFinish == nil`): pop with `dismiss()`.
+    /// - Root of the split view's detail column: a delete always clears the selection.
+    ///   After a save, a collapsed split view returns to the list, as the old stack did.
+    ///   When the list is already visible alongside, stay on the saved alias in view
+    ///   mode instead of blanking the detail column.
+    private func finish(afterSave: Bool) {
+        guard let onFinish else {
+            dismiss()
+            return
+        }
+        if afterSave && horizontalSizeClass != .compact {
+            withAnimation { isEditing = false }
+        } else {
+            onFinish()
+        }
     }
     
     private func enterEditMode() {

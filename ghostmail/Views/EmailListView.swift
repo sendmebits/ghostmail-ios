@@ -17,6 +17,8 @@ enum DestinationFilter: Equatable {
 
 struct EmailListView: View {
     @Binding var searchText: String
+    /// What the split view's detail column is showing; set by tapping a row or the chart.
+    @Binding var selection: DetailRoute?
     @State private var sortOrder: SortOrder = .cloudflareOrder
     @Query private var emailAliases: [EmailAlias]
     @State private var showingCreateSheet = false
@@ -52,14 +54,12 @@ struct EmailListView: View {
     @State private var pendingDomainFilter: DomainFilter = .all
     @State private var pendingStatusFilter: StatusFilter = .all
     
-    // Statistics state
-    @State private var emailStatistics: [EmailStatistic] = []
+    // Statistics state. `emailStatistics` is owned by ContentView so the split view's
+    // detail column (weekly / daily drill-downs) shows the same filtered data.
+    @Binding var emailStatistics: [EmailStatistic]
     @State private var isLoadingStatistics = false
     @State private var isUsingCachedStatistics = false
     @AppStorage("showAnalytics") private var showAnalytics: Bool = false
-    @State private var selectedDate: Date?
-    @State private var showDailyEmails = false
-    @State private var showWeeklyEmails = false
     @State private var lastCacheCheckTime: Date = .distantPast
     
     // Missing token detection state (for iCloud restore scenarios)
@@ -149,9 +149,16 @@ struct EmailListView: View {
         }
     }
 
-    init(searchText: Binding<String>, needsRefresh: Binding<Bool>) {
+    init(
+        searchText: Binding<String>,
+        needsRefresh: Binding<Bool>,
+        selection: Binding<DetailRoute?>,
+        emailStatistics: Binding<[EmailStatistic]>
+    ) {
         self._searchText = searchText
         self._needsRefresh = needsRefresh
+        self._selection = selection
+        self._emailStatistics = emailStatistics
         // Filter out logged out aliases
         self._emailAliases = Query(filter: #Predicate<EmailAlias> { alias in
             alias.isLoggedOut == false
@@ -696,7 +703,7 @@ struct EmailListView: View {
                     await refreshAction()
                 }
             } else {
-                List {
+                List(selection: $selection) {
                     // Chart Section - always show when analytics enabled (even with no data)
                     if showAnalytics {
                         if !isLoadingStatistics || !emailStatistics.isEmpty {
@@ -704,7 +711,7 @@ struct EmailListView: View {
                             Section {
                                 // Chart header row (not pinned - part of content)
                                 Button {
-                                    showWeeklyEmails = true
+                                    selection = .weekly
                                 } label: {
                                     HStack {
                                         // Left side: 7-Day Trend with chart icon
@@ -744,8 +751,7 @@ struct EmailListView: View {
                                     statistics: emailStatistics,
                                     showTotalBadge: false,
                                     onDayTapped: { date in
-                                        selectedDate = date
-                                        showDailyEmails = true
+                                        selection = .daily(date)
                                     }
                                 )
                                 .frame(height: 148)
@@ -795,17 +801,6 @@ struct EmailListView: View {
                 }
                 .listStyle(.plain)
                 .scrollContentBackground(.hidden)
-                .navigationDestination(for: EmailAlias.self) { email in
-                    EmailDetailView(email: email, needsRefresh: $needsRefresh)
-                }
-                .navigationDestination(isPresented: $showDailyEmails) {
-                    if let date = selectedDate {
-                        DailyEmailsView(date: date, statistics: emailStatistics)
-                    }
-                }
-                .navigationDestination(isPresented: $showWeeklyEmails) {
-                    WeeklyEmailsView(statistics: emailStatistics)
-                }
                 .refreshable {
                     await refreshAction()
                 }
@@ -865,7 +860,7 @@ struct EmailListView: View {
 
     @ToolbarContentBuilder
     private var mainToolbar: some ToolbarContent {
-        ToolbarItem(placement: .navigationBarLeading) {
+        ToolbarItem(placement: .navigation) {
             Menu {
                 // Sort option
                 Picker("Sort Order", selection: $sortOrder) {
@@ -1237,7 +1232,7 @@ private struct EmailListRowLink: View {
     let onCopied: (String) -> Void
 
     var body: some View {
-        NavigationLink(value: email) {
+        NavigationLink(value: DetailRoute.alias(email.persistentModelID)) {
             EmailRowView(email: email) {
                 let generator = UIImpactFeedbackGenerator(style: .heavy)
                 generator.impactOccurred()
@@ -1277,7 +1272,7 @@ private struct FilterSheetView: View {
     @EnvironmentObject private var cloudflareClient: CloudflareClient
 
     var body: some View {
-        NavigationView {
+        NavigationStack {
             List {
                 Section(header: Text("Destination Address")) {
                     Button(action: { pendingDestinationFilter = .all }) {
