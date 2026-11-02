@@ -45,47 +45,67 @@ class CloudflareClient: ObservableObject {
         // Load stored credentials from Keychain (migrating from UserDefaults if needed)
         let defaults = UserDefaults.standard
         
-        // Check if we need to migrate from UserDefaults to Keychain
+        // Check if we need to migrate from UserDefaults to Keychain. Only drop the
+        // legacy value once the Keychain write succeeded, so a locked keychain
+        // can't cause the only copy of a credential to be discarded.
         if let oldAccountId = defaults.string(forKey: "accountId"), !oldAccountId.isEmpty {
-            KeychainHelper.shared.save(oldAccountId, service: "ghostmail", account: "accountId")
-            defaults.removeObject(forKey: "accountId")
+            if KeychainHelper.shared.save(oldAccountId, service: "ghostmail", account: "accountId") {
+                defaults.removeObject(forKey: "accountId")
+            }
         }
         if let oldZoneId = defaults.string(forKey: "zoneId"), !oldZoneId.isEmpty {
-            KeychainHelper.shared.save(oldZoneId, service: "ghostmail", account: "zoneId")
-            defaults.removeObject(forKey: "zoneId")
+            if KeychainHelper.shared.save(oldZoneId, service: "ghostmail", account: "zoneId") {
+                defaults.removeObject(forKey: "zoneId")
+            }
         }
         if let oldApiToken = defaults.string(forKey: "apiToken"), !oldApiToken.isEmpty {
-            KeychainHelper.shared.save(oldApiToken, service: "ghostmail", account: "apiToken")
-            defaults.removeObject(forKey: "apiToken")
+            if KeychainHelper.shared.save(oldApiToken, service: "ghostmail", account: "apiToken") {
+                defaults.removeObject(forKey: "apiToken")
+            }
         }
 
-        // One-time migration: items previously written under
-        // `kSecAttrAccessibleWhenUnlocked` retain that attribute even after the
-        // helper's default changed to `…ThisDeviceOnly`. Re-save them so the
-        // stricter accessibility is applied. Idempotent and gated by a flag so
-        // we don't pay the cost on every launch.
-        let migrationFlag = "keychainAccessibilityMigratedV1"
+        // One-time migration: re-save existing items so they pick up the helper's
+        // current accessibility (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
+        // Items written earlier under `…WhenUnlocked…` keep that attribute until
+        // updated, which made them unreadable during locked background wakes.
+        // Gated by a flag so we don't pay the cost on every launch; the flag is
+        // only set once every item was migrated, so a launch while the keychain
+        // is locked simply retries on the next launch. (V1 only covered the
+        // `WhenUnlockedThisDeviceOnly` level, so it is intentionally superseded.)
+        let migrationFlag = "keychainAccessibilityMigratedV2"
         if !defaults.bool(forKey: migrationFlag) {
             var ghostmailAccounts: [String] = ["accountId", "zoneId", "apiToken"]
             if let data = defaults.data(forKey: "cloudflareZones"),
                let persistedZones = try? JSONDecoder().decode([PersistedCloudflareZone].self, from: data) {
                 ghostmailAccounts.append(contentsOf: persistedZones.map { "apiToken_\($0.zoneId)" })
             }
-            KeychainHelper.shared.migrateAccessibilityToThisDeviceOnly(
+            let ghostmailMigrated = KeychainHelper.shared.migrateAccessibilityToThisDeviceOnly(
                 service: "ghostmail",
                 accounts: ghostmailAccounts
             )
-            KeychainHelper.shared.migrateAccessibilityToThisDeviceOnly(
+            let smtpMigrated = KeychainHelper.shared.migrateAccessibilityToThisDeviceOnly(
                 service: "com.sendmebits.ghostmail.smtp",
                 accounts: ["smtp_settings"]
             )
-            defaults.set(true, forKey: migrationFlag)
+            if ghostmailMigrated && smtpMigrated {
+                defaults.set(true, forKey: migrationFlag)
+            }
         }
         
-        // Load from Keychain
-        self.accountId = (KeychainHelper.shared.readString(service: "ghostmail", account: "accountId") ?? accountId).trimmingCharacters(in: .whitespacesAndNewlines)
-        self.zoneId = (KeychainHelper.shared.readString(service: "ghostmail", account: "zoneId") ?? zoneId).trimmingCharacters(in: .whitespacesAndNewlines)
-        self.apiToken = (KeychainHelper.shared.readString(service: "ghostmail", account: "apiToken") ?? apiToken).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Load from Keychain. A read can fail for reasons other than "item not
+        // found" (notably `errSecInteractionNotAllowed` when the app is woken in
+        // the background while the device is locked). Track that so we never
+        // mistake a locked keychain for missing credentials.
+        var keychainUnavailable = false
+        func loadKeychainString(_ account: String) -> String? {
+            let result = KeychainHelper.shared.readStringResult(service: "ghostmail", account: account)
+            if result.unavailable { keychainUnavailable = true }
+            return result.value
+        }
+        
+        self.accountId = (loadKeychainString("accountId") ?? accountId).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.zoneId = (loadKeychainString("zoneId") ?? zoneId).trimmingCharacters(in: .whitespacesAndNewlines)
+        self.apiToken = (loadKeychainString("apiToken") ?? apiToken).trimmingCharacters(in: .whitespacesAndNewlines)
         self.isAuthenticated = defaults.bool(forKey: "isAuthenticated")
 
         // Load multi-zone configuration
@@ -94,7 +114,7 @@ class CloudflareClient: ObservableObject {
             if let persistedZones = try? JSONDecoder().decode([PersistedCloudflareZone].self, from: data) {
                 self.zones = persistedZones.map { pZone in
                     // Load token from Keychain
-                    var token = KeychainHelper.shared.readString(service: "ghostmail", account: "apiToken_\(pZone.zoneId)") ?? ""
+                    var token = loadKeychainString("apiToken_\(pZone.zoneId)") ?? ""
                     
                     // Fallback: If token is missing and this is the primary zone, use the primary token
                     if token.isEmpty && pZone.zoneId == self.zoneId {
@@ -137,17 +157,99 @@ class CloudflareClient: ObservableObject {
         
         // MARK: - Handle iCloud Restore Scenario
         // After restoring from iCloud backup, UserDefaults syncs but Keychain doesn't.
-        // Detect when isAuthenticated is true but tokens are missing.
-        if self.isAuthenticated && !hasValidCredentials {
-            debugLog("[CloudflareClient] ⚠️ Credentials missing after iCloud restore. Tokens not found in Keychain.")
-            debugLog("[CloudflareClient] Resetting authentication state - user will need to re-enter credentials.")
-            LogBuffer.shared.add("[CloudflareClient] Credentials missing (likely iCloud restore). Prompting re-authentication.")
-            
-            // Reset authentication state but preserve zone configuration (domain names, etc.)
-            // so user only needs to re-enter their API tokens
-            self.isAuthenticated = false
-            UserDefaults.standard.set(false, forKey: "isAuthenticated")
+        // Detect when isAuthenticated is true but tokens are genuinely missing.
+        // If the keychain merely couldn't be read (device locked during a background
+        // wake), leave auth state untouched and recover once it becomes readable.
+        self.keychainWasUnavailable = keychainUnavailable
+        if keychainUnavailable {
+            debugLog("[CloudflareClient] Keychain unavailable at launch (likely locked); deferring credential load.")
+            LogBuffer.shared.add("[CloudflareClient] Keychain unavailable at launch (device likely locked). Auth state preserved; will retry on unlock.")
         }
+        resetAuthIfCredentialsGenuinelyMissing()
+    }
+    
+    /// True when a Keychain read failed for a reason other than "item not found"
+    /// (e.g. the app was launched in the background while the device was locked),
+    /// so the credentials currently in memory may be incomplete rather than gone.
+    /// Published so views can hold off on "missing token" prompts until it clears.
+    @Published private(set) var keychainWasUnavailable = false
+    
+    /// Resets `isAuthenticated` when the stored session claims to be signed in but
+    /// the Keychain was readable and holds no usable tokens (typically after an
+    /// iCloud restore, where UserDefaults syncs but the Keychain does not).
+    /// Never acts while the Keychain is unavailable: a locked device must not be
+    /// confused with missing credentials, otherwise the login screen is persisted.
+    private func resetAuthIfCredentialsGenuinelyMissing() {
+        guard !keychainWasUnavailable else { return }
+        guard isAuthenticated && !hasValidCredentials else { return }
+        
+        debugLog("[CloudflareClient] ⚠️ Credentials missing after iCloud restore. Tokens not found in Keychain.")
+        debugLog("[CloudflareClient] Resetting authentication state - user will need to re-enter credentials.")
+        LogBuffer.shared.add("[CloudflareClient] Credentials missing (likely iCloud restore). Prompting re-authentication.")
+        
+        // Reset authentication state but preserve zone configuration (domain names, etc.)
+        // so user only needs to re-enter their API tokens
+        isAuthenticated = false
+        UserDefaults.standard.set(false, forKey: "isAuthenticated")
+    }
+    
+    /// Re-reads credentials from the Keychain after a launch where it was
+    /// unavailable (device locked). Safe to call repeatedly; it does nothing once
+    /// credentials are loaded. If the Keychain is still locked, the flag stays set
+    /// and a later call (scene active / protected data available) tries again.
+    @MainActor
+    func reloadCredentialsFromKeychainIfNeeded() {
+        guard keychainWasUnavailable || (isAuthenticated && !hasValidCredentials) else { return }
+        
+        var unavailable = false
+        func load(_ account: String) -> String? {
+            let result = KeychainHelper.shared.readStringResult(service: "ghostmail", account: account)
+            if result.unavailable { unavailable = true }
+            return result.value?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        
+        // Primary credentials: only overwrite what was actually found, so a partial
+        // read can never blank out values already in memory.
+        if let value = load("accountId"), !value.isEmpty { accountId = value }
+        if let value = load("zoneId"), !value.isEmpty { zoneId = value }
+        if let value = load("apiToken"), !value.isEmpty { apiToken = value }
+        
+        // Per-zone tokens, with the same primary-token fallback used at init.
+        for index in zones.indices where zones[index].apiToken.isEmpty {
+            var token = load("apiToken_\(zones[index].zoneId)") ?? ""
+            if token.isEmpty && zones[index].zoneId == zoneId {
+                token = apiToken
+            }
+            if !token.isEmpty {
+                zones[index].apiToken = token
+            }
+        }
+        
+        // Same single-zone migration as init, for installs with no zones array.
+        if !accountId.isEmpty, !zoneId.isEmpty, !apiToken.isEmpty, zones.isEmpty {
+            zones = [CloudflareZone(accountId: accountId, zoneId: zoneId, apiToken: apiToken, accountName: accountName, domainName: domainName)]
+        }
+        
+        keychainWasUnavailable = unavailable
+        
+        if hasValidCredentials {
+            debugLog("[CloudflareClient] Credentials reloaded from Keychain after deferred launch.")
+            LogBuffer.shared.add("[CloudflareClient] Credentials reloaded from Keychain after device unlock.")
+            persistZones()
+            
+            // The startup task skips this while credentials are empty.
+            if domainName.isEmpty {
+                Task {
+                    do {
+                        try await fetchDomainName()
+                    } catch {
+                        debugLog("Error fetching domain name after credential reload: \(error)")
+                    }
+                }
+            }
+        }
+        
+        resetAuthIfCredentialsGenuinelyMissing()
     }
     
     /// Check if we have valid credentials to make API calls.

@@ -6,6 +6,7 @@
 //
 
 import SwiftUI
+import UIKit
 import SwiftData
 import CloudKit
 
@@ -223,6 +224,13 @@ struct ghostmailApp: App {
                 .environment(\.cloudKitSyncActive, cloudKitSyncActive)
                 .environmentObject(cloudflareClient)
                 .environmentObject(deepLinkRouter)
+                .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                    // The device was unlocked while the app process was alive (e.g. it was
+                    // launched in the background by a CloudKit push). Retry reading credentials.
+                    Task { @MainActor in
+                        cloudflareClient.reloadCredentialsFromKeychainIfNeeded()
+                    }
+                }
                 .onReceive(NotificationCenter.default.publisher(for: .requestCloudKitMetadataPull)) { _ in
                     Task { @MainActor in
                         guard iCloudSyncEnabled else { return }
@@ -247,8 +255,10 @@ struct ghostmailApp: App {
                     // Start the periodic timer
                     startUpdateTimer()
                     
-                    // If authenticated, refresh data from Cloudflare in parallel for faster startup
-                    if cloudflareClient.isAuthenticated {
+                    // If authenticated, refresh data from Cloudflare in parallel for faster startup.
+                    // Require usable credentials too: on a background launch while the device is
+                    // locked the Keychain is unreadable, so tokens are empty until it unlocks.
+                    if cloudflareClient.isAuthenticated && cloudflareClient.hasValidCredentials {
                         // Run critical startup operations in parallel with timeout
                         await withTaskGroup(of: Void.self) { group in
                             // Task 1: Fetch domain name if needed
@@ -356,8 +366,11 @@ struct ghostmailApp: App {
                         }
                     }
                 }
-                // Trigger immediate foreground sync for snappy data updates
-                Task {
+                // Trigger immediate foreground sync for snappy data updates. First recover
+                // credentials if the app was launched while the device was locked (Keychain
+                // unreadable), so the sync below runs with real tokens.
+                Task { @MainActor in
+                    cloudflareClient.reloadCredentialsFromKeychainIfNeeded()
                     await performForegroundSyncIfNeeded()
                 }
                 
@@ -404,7 +417,7 @@ struct ghostmailApp: App {
     /// Uses a shorter cooldown (30s) than background polling to feel snappy without being excessive.
     @MainActor
     private func performForegroundSyncIfNeeded() async {
-        guard cloudflareClient.isAuthenticated else { return }
+        guard cloudflareClient.isAuthenticated && cloudflareClient.hasValidCredentials else { return }
         guard !isUpdating else { return }
         
         let now = Date()
@@ -455,7 +468,7 @@ struct ghostmailApp: App {
     @MainActor
     private func performBackgroundUpdateIfNeeded() async {
         // Prevent concurrent executions
-        guard cloudflareClient.isAuthenticated else { return }
+        guard cloudflareClient.isAuthenticated && cloudflareClient.hasValidCredentials else { return }
         guard !isUpdating else { return }
         
         let now = Date()

@@ -1,6 +1,25 @@
 import Foundation
 import Security
 
+/// Outcome of a keychain read. Distinguishes "the item isn't there" from
+/// "the keychain can't be read right now" (e.g. device locked, or before the
+/// first unlock after boot), which callers must not treat as missing data.
+enum KeychainReadResult {
+    case found(Data)
+    case notFound
+    case unavailable(OSStatus)
+
+    var data: Data? {
+        if case .found(let data) = self { return data }
+        return nil
+    }
+
+    var isUnavailable: Bool {
+        if case .unavailable = self { return true }
+        return false
+    }
+}
+
 final class KeychainHelper {
     static let shared = KeychainHelper()
     private init() {}
@@ -10,7 +29,14 @@ final class KeychainHelper {
     /// or device-to-device backups: tokens stay on the device they were entered
     /// on. This matches the privacy promise in README/SECURITY that secrets are
     /// kept only on the local device.
-    private static let accessibility: CFString = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    ///
+    /// `AfterFirstUnlock` (rather than `WhenUnlocked`) is deliberate: the app is
+    /// woken in the background by CloudKit silent pushes, often while the device
+    /// is locked. Under `WhenUnlocked` those reads fail with
+    /// `errSecInteractionNotAllowed`, which previously looked like "no token" and
+    /// logged the user out. Items remain unreadable until the first unlock after
+    /// boot.
+    private static let accessibility: CFString = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
 
     // MARK: - Public API (with error handling)
 
@@ -62,7 +88,13 @@ final class KeychainHelper {
         }
     }
 
-    func read(service: String, account: String) -> Data? {
+    /// Read an item, reporting *why* nothing was returned.
+    /// - `.found`: the item exists and its data was read.
+    /// - `.notFound`: the keychain was readable and the item genuinely isn't there.
+    /// - `.unavailable`: the read failed for another reason (most commonly
+    ///   `errSecInteractionNotAllowed` while the device is locked). The item may
+    ///   well exist, so callers must not treat this as "missing".
+    func readResult(service: String, account: String) -> KeychainReadResult {
         let query = [
             kSecAttrService: service,
             kSecAttrAccount: account,
@@ -73,15 +105,26 @@ final class KeychainHelper {
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
 
-        if status == errSecSuccess {
-            return result as? Data
-        } else if status != errSecItemNotFound {
+        switch status {
+        case errSecSuccess:
+            if let data = result as? Data {
+                return .found(data)
+            }
+            return .unavailable(errSecDecode)
+        case errSecItemNotFound:
+            return .notFound
+        default:
             #if DEBUG
             print("[Keychain] Failed to read item: OSStatus \(status)")
             #endif
+            return .unavailable(status)
         }
+    }
 
-        return nil
+    /// Convenience wrapper that collapses every non-success outcome to `nil`.
+    /// Use `readResult` where "locked" and "missing" must be told apart.
+    func read(service: String, account: String) -> Data? {
+        readResult(service: service, account: account).data
     }
 
     /// Delete item from Keychain
@@ -126,22 +169,54 @@ final class KeychainHelper {
         return nil
     }
 
+    /// String variant of `readResult`. A found item whose bytes aren't valid
+    /// UTF-8 is reported as `.unavailable(errSecDecode)` rather than `.notFound`,
+    /// so a corrupt value never triggers a "credentials missing" reset.
+    func readStringResult(service: String, account: String) -> (value: String?, unavailable: Bool) {
+        switch readResult(service: service, account: account) {
+        case .found(let data):
+            if let string = String(data: data, encoding: .utf8) {
+                return (string, false)
+            }
+            return (nil, true)
+        case .notFound:
+            return (nil, false)
+        case .unavailable:
+            return (nil, true)
+        }
+    }
+
     // MARK: - Migration
 
-    /// One-time migration that re-saves any existing items at the stricter
-    /// `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` accessibility level.
+    /// Re-saves any existing items at the helper's current accessibility level
+    /// (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`).
     ///
-    /// Items previously saved under `kSecAttrAccessibleWhenUnlocked` retain that
-    /// attribute until updated. Reading + saving each known item triggers the
-    /// `errSecDuplicateItem` branch in `save(...)` which now applies the new
+    /// Items keep the accessibility attribute they were written with until they
+    /// are updated. Reading + saving each known item triggers the
+    /// `errSecDuplicateItem` branch in `save(...)`, which applies the current
     /// accessibility level via `SecItemUpdate`.
     ///
-    /// Idempotent: safe to call on every launch. No-ops once items already use
-    /// the stricter level (the `SecItemUpdate` simply re-asserts the same value).
-    func migrateAccessibilityToThisDeviceOnly(service: String, accounts: [String]) {
+    /// Idempotent: safe to call repeatedly. Items that don't exist are skipped.
+    ///
+    /// - Returns: `true` if every existing item was re-saved, `false` if any item
+    ///   couldn't be read (e.g. device locked) or saved. Callers should only
+    ///   record the migration as done on `true`, and retry on a later launch
+    ///   otherwise.
+    @discardableResult
+    func migrateAccessibilityToThisDeviceOnly(service: String, accounts: [String]) -> Bool {
+        var allSucceeded = true
         for account in accounts {
-            guard let data = read(service: service, account: account) else { continue }
-            _ = save(data, service: service, account: account)
+            switch readResult(service: service, account: account) {
+            case .notFound:
+                continue
+            case .unavailable:
+                allSucceeded = false
+            case .found(let data):
+                if !save(data, service: service, account: account) {
+                    allSucceeded = false
+                }
+            }
         }
+        return allSucceeded
     }
 }

@@ -147,7 +147,7 @@ flowchart LR
 
 **Storage and credential handling:**
 - The app talks directly to Cloudflare using your API token with minimal required permissions.
-- Your Cloudflare API token is stored securely in the iOS Keychain (with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, so tokens never leave the device they were entered on, including via iCloud Keychain).
+- Your Cloudflare API token is stored securely in the iOS Keychain (with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`, so tokens never leave the device they were entered on, including via iCloud Keychain, and remain readable for background iCloud sync wake-ups after the first unlock following a restart).
 - SMTP credentials (if you configure sending email) are also stored securely in the iOS Keychain. SMTP traffic is encrypted by default (Implicit TLS or STARTTLS); plaintext is opt-in only and requires an explicit confirmation.
 - Email aliases and their metadata (website, notes, dates) can optionally sync to your iCloud account for backup; you can turn this on or off in Settings at any time.
 - Cached email statistics are written with `NSFileProtectionComplete`, so they are encrypted at rest while the device is locked. Favicon cache files also use complete file protection when available.

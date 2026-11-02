@@ -994,6 +994,13 @@ struct EmailListView: View {
                     await handleZoneChange()
                 }
             }
+            .onChange(of: cloudflareClient.keychainWasUnavailable) { _, unavailable in
+                // Keychain became readable again (device unlocked): run the
+                // missing-token check that was deferred during a locked launch.
+                if !unavailable {
+                    checkForMissingTokens()
+                }
+            }
             .onAppear {
                 checkAndReloadIfCacheUpdated()
             }
@@ -1064,6 +1071,11 @@ struct EmailListView: View {
     /// Check if any configured zones are missing their API tokens
     /// This can happen when restoring from iCloud backup since tokens are stored in Keychain
     private func checkForMissingTokens() {
+        // Empty tokens while the Keychain is unreadable (device locked during a
+        // background launch) don't mean the tokens are gone. Skip without marking
+        // the check as done; it re-runs when `keychainWasUnavailable` clears.
+        guard !cloudflareClient.keychainWasUnavailable else { return }
+        
         // Only check once per app session to avoid repeatedly prompting
         guard !hasCheckedForMissingTokens else { return }
         hasCheckedForMissingTokens = true

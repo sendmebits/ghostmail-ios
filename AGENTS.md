@@ -9,7 +9,7 @@ Ghost Mail is a SwiftUI iOS app for managing Cloudflare Email Routing aliases. S
 | File | Purpose |
 |------|---------|
 | `CloudflareClient.swift` | All Cloudflare API calls, multi-zone support, pagination (100/page) |
-| `KeychainHelper.swift` | Keychain wrapper; tokens stored at service `"ghostmail"` / account `apiToken_<zoneId>` (per-zone), with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` so secrets are not iCloud-backed |
+| `KeychainHelper.swift` | Keychain wrapper; tokens stored at service `"ghostmail"` / account `apiToken_<zoneId>` (per-zone), with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` so secrets are not iCloud-backed yet stay readable during locked background launches; use `readResult`/`readStringResult` (not `read`) when "locked" must be told apart from "missing" |
 | `StatisticsCache.swift` | 24-hour cache for email analytics |
 | `IconCache.swift` | Favicon caching (raster formats only; SVG favicons are intentionally ignored) |
 | `DeepLinkRouter.swift` | `ghostmail://create?url=` deep links |
